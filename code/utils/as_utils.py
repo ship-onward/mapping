@@ -1,3 +1,4 @@
+import csv
 import pickle, json, sys, copy
 from pathlib import Path
 from collections import Counter
@@ -24,44 +25,30 @@ from submarine.telegeography_submarine import LandingPoints
 stopwords = ['i', 'me', 'my', 'myself', 'we', 'our', 'ours', 'ourselves', 'you', "you're", "you've", "you'll", "you'd", 'your', 'yours', 'yourself', 'yourselves', 'he', 'him', 'his', 'himself', 'she', "she's", 'her', 'hers', 'herself', 'it', "it's", 'its', 'itself', 'they', 'them', 'their', 'theirs', 'themselves', 'what', 'which', 'who', 'whom', 'this', 'that', "that'll", 'these', 'those', 'am', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had', 'having', 'do', 'does', 'did', 'doing', 'a', 'an', 'the', 'and', 'but', 'if', 'or', 'because', 'as', 'until', 'while', 'of', 'at', 'by', 'for', 'with', 'about', 'against', 'between', 'into', 'through', 'during', 'before', 'after', 'above', 'below', 'to', 'from', 'up', 'down', 'in', 'out', 'on', 'off', 'over', 'under', 'again', 'further', 'then', 'once', 'here', 'there', 'when', 'where', 'why', 'how', 'all', 'any', 'both', 'each', 'few', 'more', 'most', 'other', 'some', 'such', 'no', 'nor', 'not', 'only', 'own', 'same', 'so', 'than', 'too', 'very', 's', 't', 'can', 'will', 'just', 'don', "don't", 'should', "should've", 'now', 'd', 'll', 'm', 'o', 're', 've', 'y', 'ain', 'aren', "aren't", 'couldn', "couldn't", 'didn', "didn't", 'doesn', "doesn't", 'hadn', "hadn't", 'hasn', "hasn't", 'haven', "haven't", 'isn', "isn't", 'ma', 'mightn', "mightn't", 'mustn', "mustn't", 'needn', "needn't", 'shan', "shan't", 'shouldn', "shouldn't", 'wasn', "wasn't", 'weren', "weren't", 'won', "won't", 'wouldn', "wouldn't"]
 
 def load_all_ip_to_asn_sources(ip_version=4, tags='default'):
+	directory = output_path('ip2as_data')
+	results = []
+	found_source = False
+	for source in ('rpki', 'caida', 'radb', 'cymru'):
+		path = directory / f'{source}_whois_output_v{ip_version}_{tags}'
+		asn_dict = {}
+		if (source != 'caida' or ip_version == 4) and path.is_file():
+			with path.open('rb') as fp:
+				asn_dict = pickle.load(fp)
+			found_source = True
+		elif source == 'caida' and ip_version == 4:
+			csv_path = directory / f'routeviews_pfx2as_ip_to_asn_v4_{tags}.csv'
+			if csv_path.is_file():
+				with csv_path.open(encoding='utf-8-sig', newline='') as fp:
+					for row in csv.DictReader(fp):
+						if row['asn']:
+							asn_dict[row['ip']] = [asn.strip() for asn in row['asn'].split(';') if asn.strip()]
+				found_source = True
+		print(f'From {source.upper()}, we got results for {len(asn_dict)} IPs')
+		results.append(asn_dict)
 
- # Loading data from all ip to asn sources
-
-	directory = str(output_path('ip2as_data/'))
-
-	try:
-
-		with open('{}/rpki_whois_output_v{}_{}'.format(directory, ip_version, tags), 'rb') as fp:
-			rpki_asn_dict = pickle.load(fp)
-
-		print (f'From RPKI, we got result for {len(rpki_asn_dict)} IPs')
-
-  
-		if ip_version == 4:
-			with open('{}/caida_whois_output_v{}_{}'.format(directory, ip_version, tags), 'rb') as fp:
-				caida_asn_dict = pickle.load(fp)
-		else:
-			caida_asn_dict = {}
-
-		print (f'From CAIDA, we got results for {len(caida_asn_dict)} IPs')
-
-		with open('{}/radb_whois_output_v{}_{}'.format(directory, ip_version, tags), 'rb') as fp:
-			radb_asn_dict = pickle.load(fp)
-
-		print (f'From RADB, we got results for {len(radb_asn_dict)} IPs')
-
-		with open('{}/cymru_whois_output_v{}_{}'.format(directory, ip_version, tags), 'rb') as fp:
-			cymru_asn_dict = pickle.load(fp)
-
-		print (f'From Cymru, we got results for {len(cymru_asn_dict)} IPs')
-
-		return (rpki_asn_dict, caida_asn_dict, radb_asn_dict, cymru_asn_dict)
-
-	except Exception as e:
-
-		print (f'Most likely the required files were not generated. We got the error: {str(e)}')
-		sys.exit(1)
-
+	if not found_source:
+		raise FileNotFoundError(f'No IP-to-ASN source for IPv{ip_version}/{tags} in {directory}')
+	return tuple(results)
 
 
 def load_submarine_and_asn_data():
@@ -131,7 +118,7 @@ def get_ip_to_asn_for_all_ips (all_ips, ip_version=4):
 
 	rpki_asn_dict, caida_asn_dict, radb_asn_dict, cymru_asn_dict = load_all_ip_to_asn_sources(ip_version=ip_version)
 
-	for count, ip in enumerate(all_ips):
+	for ip in all_ips:
 		result = []
 		rpki_res = rpki_asn_dict.get(ip, None)
 		if rpki_res:
@@ -153,7 +140,7 @@ def get_ip_to_asn_for_all_ips (all_ips, ip_version=4):
 
 		caida_res = caida_asn_dict.get(ip, None)
 		if caida_res:
-			result.extend(caida_res)
+			result.extend(str(asn) for asn in caida_res)
 		else:
 			individual_missed[3] += 1
 
@@ -182,16 +169,21 @@ def get_ip_to_asn_for_all_ips (all_ips, ip_version=4):
 def get_country_for_each_operator(submarine_owners, cable_dict, landing_points_dict):
 
 	org_to_country_map = {}
+	landing_country_codes = {}
 
-	for count, (org, cables) in enumerate(submarine_owners.items()):
+	for org, cables in submarine_owners.items():
 		result = []
 		for cable in cables:
 			var = set()
 			for landing_point in cable_dict[cable].landing_points:
-				landing_point_coordinates = (landing_points_dict[landing_point].latitude, landing_points_dict[landing_point].longitude)
-				country = reverse_geocode.search([landing_point_coordinates])[0]['country_code']
-				#country = landing_points_dict[landing_point].country
-				var.add(country)
+				if landing_point not in landing_points_dict:
+					continue
+				if landing_point not in landing_country_codes:
+					point = landing_points_dict[landing_point]
+					landing_country_codes[landing_point] = reverse_geocode.search(
+					 [(point.latitude, point.longitude)]
+					)[0]['country_code']
+				var.add(landing_country_codes[landing_point])
 			result.extend(list(var))
 
   # Some orgs in CAIDA have country as EU, so let's take care of that scenario as well
@@ -199,7 +191,8 @@ def get_country_for_each_operator(submarine_owners, cable_dict, landing_points_d
 			try:
 				if pycountry_convert.country_alpha2_to_continent_code(res) == 'EU':
 					result.append('EU')
-			except:
+					break
+			except KeyError:
 				continue
 
   # Check if any country name already present in the org name
@@ -299,11 +292,13 @@ def generate_as_mapping_based_on_caida_asrank_data (asn_data):
 
 	for item in asn_data:
 		try:
-			asn = item['asn']
+			asn = str(item['asn'])
 			rank = item['rank']
 			org_name = item['organization']['orgName']
 			asn_name = item['asnName']
 			country = item['country']['iso']
+			if not org_name or not asn_name or rank is None:
+				continue
 
 			# Only ASN are likely to be unique
 			# Let's first fill org_to_rank_dict
@@ -387,13 +382,11 @@ def check_short_form_overlap (submarine_org, caida_short_form_list):
 
 
 
-def examine_matched_orgs_validity (matched_orgs, submarine_owner_countries, caida_org_to_country_map):
-
-	for org in matched_orgs:
-		if len(set(submarine_owner_countries) & set(caida_org_to_country_map[org])) == 0:
-		 # print (f'Org {org} not satisifed country constraints')
-			matched_orgs.remove(org)
-
+def examine_matched_orgs_validity(matched_orgs, submarine_owner_countries, caida_org_to_country_map):
+	countries = set(submarine_owner_countries)
+	matched_orgs[:] = [
+	 org for org in matched_orgs if countries.intersection(caida_org_to_country_map.get(org, ()))
+	]
 
 
 def extract_customers_for_all_asn (asnlinks_data):
@@ -409,7 +402,10 @@ def extract_customers_for_all_asn (asnlinks_data):
 			elif value['relationship'] == 'customer':
 				provider = value['asn0']['asn']
 				customer = value['asn1']['asn']
+			else:
+				continue
 
+			provider, customer = str(provider), str(customer)
 			current_customers = asn_to_customer_asn_map.get(provider, [])
 			current_customers.append(customer)
 			asn_to_customer_asn_map[provider] = current_customers
@@ -417,7 +413,7 @@ def extract_customers_for_all_asn (asnlinks_data):
 			errors += 1
 			continue
 
-	print (f"Errors: {errors}, example 3356 customers: {len(asn_to_customer_asn_map['3356'])}")
+	print(f'ASRank customer relationships loaded for {len(asn_to_customer_asn_map)} ASNs; malformed rows: {errors}')
 
 	return asn_to_customer_asn_map
 
@@ -425,7 +421,7 @@ def extract_customers_for_all_asn (asnlinks_data):
 
 def generate_asn_list_given_best_org_match (best_match_org, all_matches, asn_to_customer_asn_map, caida_org_to_asn_dict):
 
-	asn_list = caida_org_to_asn_dict[best_match_org]
+	asn_list = list(caida_org_to_asn_dict[best_match_org])
 	for org in all_matches:
 		org_asn = caida_org_to_asn_dict[org]
 		current_asn_list_customers = []
@@ -635,7 +631,7 @@ def get_best_fit_caida_org_name_for_submarine_owner():
 			print (f'Finished processing {count} of {len(submarine_owners_ranked)}')
 
 
-	print (f'Example length of Orange : {len(submarine_owner_to_asn_list["Orange"])}')
+	print(f'Matched {len(submarine_owner_to_asn_list)} of {len(submarine_owners)} submarine cable owners')
 
 	# Let's save the results for future use
 	save_directory = output_path('mapping_outputs')

@@ -42,8 +42,13 @@ def get_cable_details():
 
 
 
-def get_future_cables (cable_dict):
-	return [cable for cable, values in cable_dict.items() if values.rfs >= 2022]
+def get_future_cables(cable_dict, future_rfs_year=2027):
+	future_cables = []
+	for cable, values in cable_dict.items():
+		status = values.other_info.get('status') if isinstance(values.other_info, dict) else None
+		if status == 'planned' or (status != 'in_service' and (values.rfs or 0) >= future_rfs_year):
+			future_cables.append(cable)
+	return future_cables
 
 
 
@@ -104,16 +109,16 @@ def list_conversion_from_array (array):
 
 
 
-def get_landing_point_info (tree_index, landing_points_dict, latlon_dict, latlons):
-    return landing_points_dict[latlon_dict[latlons[tree_index]]]
+def get_landing_point_info (tree_index, landing_points_dict, landing_ids_by_tree_index, latlons):
+    return landing_points_dict[landing_ids_by_tree_index[tree_index]]
 
 
 
-def prepare_landing_point_lookup(landing_points_dict, latlon_dict, latlons):
+def prepare_landing_point_lookup(landing_points_dict, landing_ids_by_tree_index, latlons):
     landing_points_by_tree_index = []
     landing_point_cables_by_tree_index = []
-    for latlon in latlons:
-        landing_point = landing_points_dict[latlon_dict[latlon]]
+    for landing_id in landing_ids_by_tree_index:
+        landing_point = landing_points_dict[landing_id]
         landing_points_by_tree_index.append(landing_point)
         landing_point_cables_by_tree_index.append(frozenset(landing_point.cable))
     return landing_points_by_tree_index, landing_point_cables_by_tree_index
@@ -133,7 +138,7 @@ def _attach_scores_to_candidate_cables(candidate_cables, latlon_pair, scores_pai
     return out
 
 
-def get_cable_for_given_latlon_pair (latlon_pair, tree, scores_pair, future_cables, landing_points_dict, latlon_dict, latlons, category, cable_dict=None, landing_points_by_tree_index=None, landing_point_cables_by_tree_index=None, candidate_cache=None):
+def get_cable_for_given_latlon_pair (latlon_pair, tree, scores_pair, future_cables, landing_points_dict, landing_ids_by_tree_index, latlons, category, cable_dict=None, landing_points_by_tree_index=None, landing_point_cables_by_tree_index=None, candidate_cache=None):
     if candidate_cache is not None:
         cache_key = _latlon_pair_cache_key(category, latlon_pair)
         candidate_cables = candidate_cache.get(cache_key)
@@ -146,7 +151,7 @@ def get_cable_for_given_latlon_pair (latlon_pair, tree, scores_pair, future_cabl
         cable_dict = get_cable_details()
 
     if landing_points_by_tree_index is None or landing_point_cables_by_tree_index is None:
-        landing_points_by_tree_index, landing_point_cables_by_tree_index = prepare_landing_point_lookup(landing_points_dict, latlon_dict, latlons)
+        landing_points_by_tree_index, landing_point_cables_by_tree_index = prepare_landing_point_lookup(landing_points_dict, landing_ids_by_tree_index, latlons)
 
     radians_latlon_pair = list(map(convert_degrees_to_randians, latlon_pair))
     candidate_cables = {}
@@ -217,9 +222,9 @@ def save_checkpoint_part(part_mapping, part_file):
 	save_results_to_file(part_mapping, str(part_file.parent), part_file.name)
 
 
-def _init_cable_mapping_worker(latlon_cluster_and_score_map, category, tree, future_cables, closest_submarine_org, submarine_owners_dict, cable_dict, landing_points_dict, latlon_dict, latlons):
+def _init_cable_mapping_worker(latlon_cluster_and_score_map, category, tree, future_cables, closest_submarine_org, submarine_owners_dict, cable_dict, landing_points_dict, landing_ids_by_tree_index, latlons):
 	global _CABLE_MAPPING_WORKER_CONTEXT
-	landing_points_by_tree_index, landing_point_cables_by_tree_index = prepare_landing_point_lookup(landing_points_dict, latlon_dict, latlons)
+	landing_points_by_tree_index, landing_point_cables_by_tree_index = prepare_landing_point_lookup(landing_points_dict, landing_ids_by_tree_index, latlons)
 	_CABLE_MAPPING_WORKER_CONTEXT = {
 	 'latlon_cluster_and_score_map': latlon_cluster_and_score_map,
 	 'category': category,
@@ -229,7 +234,7 @@ def _init_cable_mapping_worker(latlon_cluster_and_score_map, category, tree, fut
 	 'submarine_owners_dict': submarine_owners_dict,
 	 'cable_dict': cable_dict,
 	 'landing_points_dict': landing_points_dict,
-	 'latlon_dict': latlon_dict,
+	 'landing_ids_by_tree_index': landing_ids_by_tree_index,
 	 'latlons': latlons,
 	 'landing_points_by_tree_index': landing_points_by_tree_index,
 	 'landing_point_cables_by_tree_index': landing_point_cables_by_tree_index,
@@ -256,7 +261,7 @@ def _generate_cable_mapping_part_worker(chunk_start, chunk_links, part_file):
 		 context['submarine_owners_dict'],
 		 context['cable_dict'],
 		 context['landing_points_dict'],
-		 context['latlon_dict'],
+		 context['landing_ids_by_tree_index'],
 		 context['latlons'],
 		 landing_points_by_tree_index=context['landing_points_by_tree_index'],
 		 landing_point_cables_by_tree_index=context['landing_point_cables_by_tree_index'],
@@ -310,7 +315,7 @@ def cleanup_checkpoint_parts(parts_directory):
 		logger.warning('Checkpoint directory kept because it is not empty after part cleanup: %s', parts_directory)
 
 
-def generate_cable_mapping_for_single_link(ip_1, ip_2, latlon_cluster_and_score_map, category, tree, future_cables, closest_submarine_org, submarine_owners_dict, cable_dict, landing_points_dict, latlon_dict, latlons, landing_points_by_tree_index=None, landing_point_cables_by_tree_index=None, candidate_cache=None, ip_cluster_cache=None):
+def generate_cable_mapping_for_single_link(ip_1, ip_2, latlon_cluster_and_score_map, category, tree, future_cables, closest_submarine_org, submarine_owners_dict, cable_dict, landing_points_dict, landing_ids_by_tree_index, latlons, landing_points_by_tree_index=None, landing_point_cables_by_tree_index=None, candidate_cache=None, ip_cluster_cache=None):
 
 	link_all_scores_cable_map = {}
 
@@ -322,7 +327,7 @@ def generate_cable_mapping_for_single_link(ip_1, ip_2, latlon_cluster_and_score_
 	for mean_cluster_combination, scores_combination in zip(product(mean_cluster_1, mean_cluster_2), product(len_cluster_1, len_cluster_2)):
 		cables = get_cable_for_given_latlon_pair(
 		 mean_cluster_combination, tree, scores_combination, future_cables,
-		 landing_points_dict, latlon_dict, latlons, category,
+		 landing_points_dict, landing_ids_by_tree_index, latlons, category,
 		 cable_dict=cable_dict,
 		 landing_points_by_tree_index=landing_points_by_tree_index,
 		 landing_point_cables_by_tree_index=landing_point_cables_by_tree_index,
@@ -368,11 +373,11 @@ def generate_cable_mapping_for_single_link(ip_1, ip_2, latlon_cluster_and_score_
 	return link_all_scores_cable_map
 
 
-def generate_cable_mapping_for_given_category (category_links, latlon_cluster_and_score_map, category, tree, future_cables, closest_submarine_org, submarine_owners_dict, cable_dict, landing_points_dict, latlon_dict, latlons, save_file = None, resume=True, checkpoint_interval=50000, progress_interval=5000, cleanup_checkpoints=True, mapping_workers=1):
+def generate_cable_mapping_for_given_category (category_links, latlon_cluster_and_score_map, category, tree, future_cables, closest_submarine_org, submarine_owners_dict, cable_dict, landing_points_dict, landing_ids_by_tree_index, latlons, save_file = None, resume=True, checkpoint_interval=50000, progress_interval=5000, cleanup_checkpoints=True, mapping_workers=1):
 
 	save_directory = output_path('mapping_outputs')
 	save_directory.mkdir(parents=True, exist_ok=True)
-	landing_points_by_tree_index, landing_point_cables_by_tree_index = prepare_landing_point_lookup(landing_points_dict, latlon_dict, latlons)
+	landing_points_by_tree_index, landing_point_cables_by_tree_index = prepare_landing_point_lookup(landing_points_dict, landing_ids_by_tree_index, latlons)
 	candidate_cache = {}
 	ip_cluster_cache = {}
 
@@ -419,7 +424,7 @@ def generate_cable_mapping_for_given_category (category_links, latlon_cluster_an
 			part_mapping[(ip_1, ip_2)] = generate_cable_mapping_for_single_link(
 			 ip_1, ip_2, latlon_cluster_and_score_map, category, tree, future_cables,
 			 closest_submarine_org, submarine_owners_dict, cable_dict, landing_points_dict,
-			 latlon_dict, latlons,
+			 landing_ids_by_tree_index, latlons,
 			 landing_points_by_tree_index=landing_points_by_tree_index,
 			 landing_point_cables_by_tree_index=landing_point_cables_by_tree_index,
 			 candidate_cache=candidate_cache,
@@ -448,7 +453,7 @@ def generate_cable_mapping_for_given_category (category_links, latlon_cluster_an
 		  submarine_owners_dict,
 		  cable_dict,
 		  landing_points_dict,
-		  latlon_dict,
+		  landing_ids_by_tree_index,
 		  latlons,
 		 ),
 		) as executor:
@@ -488,7 +493,7 @@ def generate_cable_mapping_for_given_category (category_links, latlon_cluster_an
 
 
 
-def general_cable_mapping_helper (categories_map, latlon_cluster_and_score_map, tree, future_cables, closest_submarine_org, submarine_owners_dict, cable_dict, landing_points_dict, latlon_dict, latlons, max_links_to_process=None, server_id=None, mode=0, ip_version=4, resume=True, checkpoint_interval=50000, progress_interval=5000, cleanup_checkpoints=True, mapping_workers=1):
+def general_cable_mapping_helper (categories_map, latlon_cluster_and_score_map, tree, future_cables, closest_submarine_org, submarine_owners_dict, cable_dict, landing_points_dict, landing_ids_by_tree_index, latlons, max_links_to_process=None, server_id=None, mode=0, ip_version=4, resume=True, checkpoint_interval=50000, progress_interval=5000, cleanup_checkpoints=True, mapping_workers=1, collect_results=True):
 
 	cable_mapping_all_categories = {} 
 
@@ -511,30 +516,32 @@ def general_cable_mapping_helper (categories_map, latlon_cluster_and_score_map, 
 				if server_id:
 					save_file += '_s{}'.format(server_id)
 
-				cable_mapping = generate_cable_mapping_for_given_category(category_links, latlon_cluster_and_score_map, category, tree, future_cables, closest_submarine_org, submarine_owners_dict, cable_dict, landing_points_dict, latlon_dict, latlons, save_file, resume=resume, checkpoint_interval=checkpoint_interval, progress_interval=progress_interval, cleanup_checkpoints=cleanup_checkpoints, mapping_workers=mapping_workers)
+				cable_mapping = generate_cable_mapping_for_given_category(category_links, latlon_cluster_and_score_map, category, tree, future_cables, closest_submarine_org, submarine_owners_dict, cable_dict, landing_points_dict, landing_ids_by_tree_index, latlons, save_file, resume=resume, checkpoint_interval=checkpoint_interval, progress_interval=progress_interval, cleanup_checkpoints=cleanup_checkpoints, mapping_workers=mapping_workers)
 
 			else:
 				save_file = 'cable_mapping_sol_validated_{}_v{}'.format(category, ip_version)
 				if server_id:
 					save_file += '_s{}'.format(server_id)
 
-				cable_mapping = generate_cable_mapping_for_given_category(category_links, latlon_cluster_and_score_map, category, tree, future_cables, closest_submarine_org, submarine_owners_dict, cable_dict, landing_points_dict, latlon_dict, latlons, save_file, resume=resume, checkpoint_interval=checkpoint_interval, progress_interval=progress_interval, cleanup_checkpoints=cleanup_checkpoints, mapping_workers=mapping_workers)
+				cable_mapping = generate_cable_mapping_for_given_category(category_links, latlon_cluster_and_score_map, category, tree, future_cables, closest_submarine_org, submarine_owners_dict, cable_dict, landing_points_dict, landing_ids_by_tree_index, latlons, save_file, resume=resume, checkpoint_interval=checkpoint_interval, progress_interval=progress_interval, cleanup_checkpoints=cleanup_checkpoints, mapping_workers=mapping_workers)
 
-			cable_mapping_all_categories[category] = cable_mapping
+			if collect_results:
+				cable_mapping_all_categories[category] = cable_mapping
+			del cable_mapping
 
 	return cable_mapping_all_categories
 
 
 
-def generate_cable_mapping (max_links_to_process=None, max_links_to_process_sol_validated=None, server_id=None, mode=2, ip_version=4, sol_threshold=0.01, geolocation_threshold=0.6, ignore=True, source_mode='ripe_only', geo_source_mode='maxmind_only', use_owner_score=True, resume=True, checkpoint_interval=50000, progress_interval=5000, cleanup_checkpoints=True, mapping_workers=1):
+def generate_cable_mapping (max_links_to_process=None, max_links_to_process_sol_validated=None, server_id=None, mode=2, ip_version=4, sol_threshold=0.01, geolocation_threshold=0.6, ignore=True, source_mode='ripe_only', geo_source_mode='maxmind_only', use_owner_score=True, resume=True, checkpoint_interval=50000, progress_interval=5000, cleanup_checkpoints=True, mapping_workers=1, future_rfs_year=2027, collect_results=True):
 
 	links, all_ips = load_all_links_and_ips_data(ip_version=ip_version, source_mode=source_mode)
 	geolocation_latlon_cluster_and_score_map, geolocation_latlon_cluster_and_score_map_sol_validated, categories_map, categories_map_sol_validated = load_required_files (all_ips, links, mode=mode, ip_version=ip_version, sol_threshold=sol_threshold, geolocation_threshold=geolocation_threshold, ignore=ignore, geo_source_mode=geo_source_mode)
 
 	cable_dict = get_cable_details()
-	future_cables = set(get_future_cables(cable_dict))
+	future_cables = set(get_future_cables(cable_dict, future_rfs_year=future_rfs_year))
 	submarine_owners_dict = get_submarine_owners()
-	landing_points_dict, latlon_dict, latlons, tree = get_all_latlon_locations_ball_tree()
+	landing_points_dict, landing_ids_by_tree_index, latlons, tree = get_all_latlon_locations_ball_tree()
 
 	if use_owner_score:
 		closest_submarine_org = generate_closest_submarine_org(all_ips, ip_version=ip_version)
@@ -548,23 +555,23 @@ def generate_cable_mapping (max_links_to_process=None, max_links_to_process_sol_
 		logger.info('Currently processing mode: %s', mode)
 		cable_mapping = general_cable_mapping_helper(categories_map, geolocation_latlon_cluster_and_score_map, tree, 
 		            future_cables, closest_submarine_org, submarine_owners_dict, cable_dict,
-		            landing_points_dict, latlon_dict, latlons,
+		            landing_points_dict, landing_ids_by_tree_index, latlons,
 		            max_links_to_process=max_links_to_process, server_id=server_id,
 		            mode=0, ip_version=ip_version, resume=resume,
 		            checkpoint_interval=checkpoint_interval, progress_interval=progress_interval,
 		            cleanup_checkpoints=cleanup_checkpoints,
-		            mapping_workers=mapping_workers)
+		            mapping_workers=mapping_workers, collect_results=collect_results)
 
 	if mode in [1, 2]:
 		logger.info('Currently processing mode: %s', mode)
 		cable_mapping_sol_validated = general_cable_mapping_helper(categories_map_sol_validated, geolocation_latlon_cluster_and_score_map_sol_validated, 
 		                tree, future_cables, closest_submarine_org, submarine_owners_dict, cable_dict,
-		                landing_points_dict, latlon_dict, latlons,
+		                landing_points_dict, landing_ids_by_tree_index, latlons,
 		                max_links_to_process=max_links_to_process_sol_validated, server_id=server_id,
 		                mode=1, ip_version=ip_version, resume=resume,
 		                checkpoint_interval=checkpoint_interval, progress_interval=progress_interval,
 		                cleanup_checkpoints=cleanup_checkpoints,
-		                mapping_workers=mapping_workers)
+		                mapping_workers=mapping_workers, collect_results=collect_results)
 
 	return cable_mapping, cable_mapping_sol_validated
 
@@ -578,7 +585,7 @@ def generate_cable_mapping_test(mode=2, ip_version=4, sol_threshold=0.01, geoloc
 	cable_dict = get_cable_details()
 	future_cables = set(get_future_cables(cable_dict))
 	submarine_owners_dict = get_submarine_owners()
-	landing_points_dict, latlon_dict, latlons, tree = get_all_latlon_locations_ball_tree()
+	landing_points_dict, landing_ids_by_tree_index, latlons, tree = get_all_latlon_locations_ball_tree()
 
 	if use_owner_score:
 		closest_submarine_org = generate_closest_submarine_org(all_ips, ip_version=ip_version)
@@ -592,7 +599,7 @@ def generate_cable_mapping_test(mode=2, ip_version=4, sol_threshold=0.01, geoloc
 		print (f'Currently processing mode : {mode}')
 		cable_mapping = general_cable_mapping_helper(categories_map, geolocation_latlon_cluster_and_score_map, tree, 
 		            future_cables, closest_submarine_org, submarine_owners_dict, cable_dict,
-		            landing_points_dict, latlon_dict, latlons,
+		            landing_points_dict, landing_ids_by_tree_index, latlons,
 		            max_links_to_process=max_links_to_process, server_id=server_id,
 		            mode=0, ip_version=ip_version)
 
@@ -600,7 +607,7 @@ def generate_cable_mapping_test(mode=2, ip_version=4, sol_threshold=0.01, geoloc
 		print (f'Currently processing mode : {mode}')
 		cable_mapping_sol_validated = general_cable_mapping_helper(categories_map_sol_validated, geolocation_latlon_cluster_and_score_map_sol_validated, 
 		                tree, future_cables, closest_submarine_org, submarine_owners_dict, cable_dict,
-		                landing_points_dict, latlon_dict, latlons,
+		                landing_points_dict, landing_ids_by_tree_index, latlons,
 		                max_links_to_process=max_links_to_process_sol_validated, server_id=server_id,
 		                mode=1, ip_version=ip_version)
 
@@ -650,7 +657,7 @@ def get_load_all_cable_mapping_merged_output(mode=2, ip_version=4):
 
 def generate_reverse_landing_points_dict ():
 
-	landing_points_dict, latlon_dict, latlons, tree = get_all_latlon_locations_ball_tree()
+	landing_points_dict, landing_ids_by_tree_index, latlons, tree = get_all_latlon_locations_ball_tree()
 	return {v._replace(cable=tuple(v.cable)) : k for k, v in landing_points_dict.items()}
 
 
@@ -747,43 +754,42 @@ def select_cables_for_given_link (link, scores_and_cables, weight_tuple, de_te_a
 	if len(scores_and_cables) == 0:
 		return {}, 0
 
- # Let's examine all the predicted cables
+	any_distance_passed = False
 	for cable, score_tuples in scores_and_cables.items():
 		scores = []
+		if cable_to_lp_id_sets is None:
+			connected_points = cable_to_lp_ids.get(cable)
+			if connected_points is not None:
+				connected_points = [set(component) for component in connected_points]
+		else:
+			connected_points = cable_to_lp_id_sets.get(cable)
 		for score_tuple in score_tuples:
 			score_for_tuple = assign_overall_score(score_tuple, weight_tuple, category)
-			res = True
-			if score_for_tuple:
-				lp_id = get_landing_point_id_from_landing_points_list(score_for_tuple[0], reverse_landing_points_dict, landing_point_id_cache)
-				try:
-					lp_id_set = _get_cached_lp_id_set(lp_id, lp_id_set_cache)
-					# Check to see if both the landing points are connected
-					if cable_to_lp_id_sets is not None:
-						cable_connected_points = cable_to_lp_id_sets[cable]
-						res = any(len(lp_id_set & connected_points) == 2 for connected_points in cable_connected_points)
-					else:
-						cable_connected_points = cable_to_lp_ids[cable]
-						res = any(len(lp_id_set & set(item)) == 2 for item in cable_connected_points)
-				except:
-					pass 
-				if res:
-					score_for_tuple = (lp_id, score_for_tuple[-1])
-					scores.append(score_for_tuple)
+			if score_for_tuple is None:
+				continue
+			any_distance_passed = True
+			lp_id = get_landing_point_id_from_landing_points_list(
+			 score_for_tuple[0], reverse_landing_points_dict, landing_point_id_cache,
+			)
+			lp_id_set = _get_cached_lp_id_set(lp_id, lp_id_set_cache)
+			if '' in lp_id_set or len(lp_id_set) != 2:
+				continue
+			if connected_points is None or any(lp_id_set <= component for component in connected_points):
+				scores.append((lp_id, score_for_tuple[-1]))
 
-		if len(scores) > 0:
-			max_score = max(scores, key=lambda x: x[1])
-			# Checking if other selections are within the threshold
-			ret_cable_scores = [item for item in sorted(scores, key = lambda x: x[1], reverse=True) if (max_score[1] - item[1]) <= max_score[1] * threshold]
-			ret_dict[cable] = ret_cable_scores
+		if scores:
+			max_score = max(score for _, score in scores)
+			ret_dict[cable] = [
+			 item for item in sorted(scores, key=lambda item: item[1], reverse=True)
+			 if max_score - item[1] <= max_score * threshold
+			]
 
-	if len(ret_dict) > 0:
-		return {k: v for k, v in sorted(ret_dict.items(), key=lambda item: item[1][0][1], reverse=True)}, 0
-	else:
-		if res == True: # Means that we never went inside if score_for_tuple (otherwise, if we went inside and got res = True, then length won't be 0)
-			de_te_additions.append(link)
-			return {}, 1
-		return {}, 0
-
+	if ret_dict:
+		return dict(sorted(ret_dict.items(), key=lambda item: item[1][0][1], reverse=True)), 0
+	if not any_distance_passed:
+		de_te_additions.append(link)
+		return {}, 1
+	return {}, 0
 
 
 def generate_final_mapping_helper (cable_mapping, de_te_additions, cable_to_lp_ids, reverse_landing_points_dict, threshold=0.05):
@@ -832,7 +838,6 @@ def generate_final_mapping_helper (cable_mapping, de_te_additions, cable_to_lp_i
 						if (overall_max_score - c_score) <= overall_max_score * threshold:
 							landing_points = single_content[0]
 							single_cable_landing_points.append(landing_points)
-					landing_points = list(set(landing_points))
 					selected_landing_points.append(single_cable_landing_points)
 
 			else:

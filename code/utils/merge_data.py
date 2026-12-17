@@ -115,6 +115,7 @@ def merge_cable_mapping_results_for_each_category (directory, list_of_files=[], 
 					count += 1
 					logger.info('Processed %d files', count)
 
+				del content
 				if count >= limit:
 					break
 

@@ -3,7 +3,6 @@ cymruwhois
 geoip2
 geopandas
 geopy
-graphqlclient
 haversine
 numpy
 pycountry

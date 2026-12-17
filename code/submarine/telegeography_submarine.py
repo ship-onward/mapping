@@ -263,17 +263,14 @@ def get_all_latlon_locations_ball_tree ():
     with open(save_directory / 'landing_points_dict', 'rb') as fp:
         landing_points_dict = load_pickle(fp)
     
-    latlon_dict = {}
-    for key, value in landing_points_dict.items():
-    	latlon_dict[(value.latitude, value.longitude)] = key
-    
-    latlons = list(latlon_dict.keys())
+    landing_ids_by_tree_index = list(landing_points_dict)
+    latlons = [(point.latitude, point.longitude) for point in landing_points_dict.values()]
 
     latlons_in_radians = list(map(convert_degrees_to_randians, latlons))
 
     tree = BallTree(latlons_in_radians, metric = "haversine", leaf_size=2)
     
-    return (landing_points_dict, latlon_dict, latlons, tree)
+    return (landing_points_dict, landing_ids_by_tree_index, latlons, tree)
 
 
 def convert_degrees_to_randians(item):
@@ -283,7 +280,7 @@ def list_conversion_from_array (array):
 	return [i.tolist() for i in array]
 
 
-def get_landing_points_cables_near_location (fixed_point, tree, landing_points_dict, latlon_dict, latlons):
+def get_landing_points_cables_near_location (fixed_point, tree, landing_points_dict, landing_ids_by_tree_index, latlons):
 
 	initial_distance = 50
 	increase_distance = 50
@@ -292,7 +289,7 @@ def get_landing_points_cables_near_location (fixed_point, tree, landing_points_d
 
 	# print ('Using the updated version 3')
 
-	while len(ind[0]) < 3:
+	while len(ind[0]) < min(3, len(latlons)):
 		ind, dist = map(list_conversion_from_array, tree.query_radius(converted_fixed_point, initial_distance/6371, return_distance=True))
 		initial_distance += increase_distance
 
@@ -300,7 +297,7 @@ def get_landing_points_cables_near_location (fixed_point, tree, landing_points_d
 	landing_points = []
 
 	for i in range(len(ind[0])):
-		landing_point = landing_points_dict[latlon_dict[latlons[ind[0][i]]]]
+		landing_point = landing_points_dict[landing_ids_by_tree_index[ind[0][i]]]
 		cables.append(landing_point.cable)
 		landing_points.append(landing_point)
 

@@ -302,7 +302,10 @@ def get_sorted_mean_clusters (cluster):
 
 
 def cluster_locations(locations_list):
-    cluster = DBSCAN(eps=100/6371., min_samples = 1, algorithm='ball_tree', metric='haversine', leaf_size=2).fit_predict(np.radians(locations_list))
+    radians = np.radians(locations_list)
+    if radians.shape == (1, 2) and np.isfinite(radians).all():
+        return [[locations_list[0]]], [1.0]
+    cluster = DBSCAN(eps=100/6371., min_samples=1, algorithm='ball_tree', metric='haversine', leaf_size=2).fit_predict(radians)
     return get_cluster_as_list(cluster, locations_list)
 
 
@@ -683,12 +686,9 @@ def get_index_for_country_code_in_gdf (countries_list, index_to_country_code_map
 def get_neighbor_for_given_country_index(gdf_dict, index_list):
 	neighbors_list = []
 	for item in index_list:
-		if item:
-			if gdf_dict['NEIGHBORS'][item]:
-				neighbors = gdf_dict['NEIGHBORS'][item].split('; ')
-			else:
-				neighbors = None
-			neighbors_list.append(neighbors)
+		neighbors = gdf_dict['NEIGHBORS'].get(item)
+		if isinstance(neighbors, str) and neighbors:
+			neighbors_list.append(neighbors.split('; '))
 
 	return neighbors_list
 

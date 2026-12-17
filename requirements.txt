@@ -3,7 +3,6 @@ cymruwhois==1.6
 geoip2==4.7.0
 geopandas==0.13.2
 geopy==2.4.0
-graphqlclient==0.2.4
 haversine==2.8.0
 numpy==1.21.4
 pycountry==22.3.5

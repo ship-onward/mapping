@@ -1,4 +1,5 @@
 import argparse
+import math
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -22,9 +23,16 @@ def parse_args():
 	parser.add_argument('--measurements', nargs='+', default=['5051', '5151'])
 	parser.add_argument('--chunk-hours', type=float, default=1.0, help='RIPE API request window size. Smaller values avoid huge responses.')
 	parser.add_argument('--no-resume', action='store_true', help='Ignore existing RIPE resume state and start from the beginning.')
+	parser.add_argument('--use-env-proxy', action='store_true', help='Use proxy settings from the environment. The default is a direct connection.')
+	parser.add_argument('--workers', type=int, default=1, help='Number of measurements to fetch concurrently. The default is 1.')
 	parser.add_argument('--log-dir', default=str(log_path()), help='Directory for automatic run logs.')
 	parser.add_argument('--log-level', default='INFO', help='Logging level: DEBUG, INFO, WARNING, ERROR, or CRITICAL.')
-	return parser.parse_args()
+	args = parser.parse_args()
+	if args.workers < 1:
+		parser.error('--workers must be positive')
+	if not math.isfinite(args.chunk_hours) or args.chunk_hours <= 0:
+		parser.error('--chunk-hours must be finite and positive')
+	return args
 
 
 def parse_date(value):
@@ -57,6 +65,7 @@ def fetch_measurement(args, start_time, end_time, measurement):
 	 False,
 	 chunk_hours=args.chunk_hours,
 	 resume=not args.no_resume,
+	 use_env_proxy=args.use_env_proxy,
 	)
 	logger.info('Measurement %s produced %d unique links', measurement, len(result))
 	return measurement, len(result)
@@ -73,8 +82,13 @@ def main():
 
 	Path(str(output_path('ripe_data'))).mkdir(parents=True, exist_ok=True)
 
-	measurements = [str(measurement) for measurement in args.measurements]
-	max_workers = min(2, len(measurements))
+	measurements = list(dict.fromkeys(args.measurements))
+	max_workers = min(args.workers, len(measurements))
+	if max_workers == 1:
+		for measurement in measurements:
+			fetch_measurement(args, start_time, end_time, measurement)
+		return
+
 	with ThreadPoolExecutor(max_workers=max_workers) as executor:
 		futures = {
 		 executor.submit(fetch_measurement, args, start_time, end_time, measurement): measurement

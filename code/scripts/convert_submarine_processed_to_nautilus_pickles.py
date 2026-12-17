@@ -50,7 +50,8 @@ def parse_int(value, default=0):
 def split_owners(value):
 	if not value:
 		return []
-	return [item.strip() for item in value.split(',') if item.strip()]
+	owners = (item.strip() for item in value.split(','))
+	return list(dict.fromkeys(owner for owner in owners if owner.casefold() not in {'', 'n.a.', 'n/a', 'none'}))
 
 
 def build_pickles(processed_dir):
@@ -82,7 +83,7 @@ def build_pickles(processed_dir):
 	for row in cables_rows:
 		cable_id = row['cable_id']
 		cable_name = row.get('cable_name') or cable_id
-		landing_ids = cable_to_landing_ids.get(cable_id, [])
+		landing_ids = list(dict.fromkeys(cable_to_landing_ids.get(cable_id, [])))
 		owners = split_owners(row.get('owners'))
 
 		cable_info_dict[cable_id] = Cable(
@@ -115,9 +116,7 @@ def build_pickles(processed_dir):
 			if cable_id not in country_dict[base['country']]:
 				country_dict[base['country']].append(cable_id)
 
-		cable_to_connected_location_ids[cable_name] = [
-		 list(pair) for pair in zip(landing_ids, landing_ids[1:])
-		]
+		cable_to_connected_location_ids[cable_name] = [landing_ids]
 
 	return {
 	 'cable_info_dict': cable_info_dict,

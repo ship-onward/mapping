@@ -10,3 +10,5 @@ __pycache__/
 # Contrast runtime outputs. Keep contrast source scripts and README tracked.
 contrast/output/
 contrast/*.log
+
+.venv

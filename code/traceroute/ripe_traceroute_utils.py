@@ -14,6 +14,10 @@ from collections import namedtuple
 from functools import lru_cache
 
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import sleep
+
+from urllib3.exceptions import ProtocolError
 
 from ipaddress import ip_network, ip_address
 
@@ -33,6 +37,14 @@ Location = namedtuple('Location', ['city', 'subdivisions', 'country', 'accuracy_
 MaxmindLocation = namedtuple('MaxmindLocation', ['city', 'subdivisions', 'country', 'accuracy_radius', 'latitude', 'longitude', 'autonomous_system_number', 'network'])
 
 logger = get_logger(__name__)
+MAX_CHUNK_RETRIES = 5
+CHUNK_NETWORK_ERRORS = (
+	requests.exceptions.ChunkedEncodingError,
+	requests.exceptions.ConnectionError,
+	requests.exceptions.Timeout,
+	requests.exceptions.HTTPError,
+	ProtocolError,
+)
 
 
 def _time_slug(value):
@@ -137,7 +149,7 @@ def _parse_ripe_atlas_response(response):
 	return list(_iter_ripe_atlas_response(response))
 
 
-def _iter_ripe_traceroutes_for_window(start_time, end_time, msm_id):
+def _iter_ripe_traceroutes_for_window(start_time, end_time, msm_id, use_env_proxy=False):
 	save_directory = output_path('ripe_data')
 	save_directory.mkdir(parents=True, exist_ok=True)
 	raw_file = _raw_output_file(save_directory, msm_id, start_time, end_time)
@@ -151,8 +163,23 @@ def _iter_ripe_traceroutes_for_window(start_time, end_time, msm_id):
 
 	logger.info('Streaming RIPE traceroutes from Atlas for %s to %s', start_time, end_time)
 	url, params = _ripe_atlas_url_and_params(start_time, end_time, msm_id)
-	with requests.get(url, params=params, stream=True, timeout=(15, 180)) as response:
-		yield from _iter_ripe_atlas_response(response)
+	with requests.Session() as session:
+		session.trust_env = use_env_proxy
+		with session.get(
+		 url, params=params, stream=True, timeout=(30, 180), headers={'Connection': 'close'},
+		) as response:
+			yield from _iter_ripe_atlas_response(response)
+
+
+def _write_ripe_pickle(path, data):
+	with NamedTemporaryFile(dir=path.parent, prefix=f'.{path.name}.', delete=False) as stream:
+		temporary = Path(stream.name)
+	try:
+		with temporary.open('wb') as stream:
+			pickle.dump(data, stream, protocol=pickle.HIGHEST_PROTOCOL)
+		os.replace(temporary, path)
+	finally:
+		temporary.unlink(missing_ok=True)
 
 
 def _transform_single_traceroute(traceroute):
@@ -190,64 +217,18 @@ def _update_link_latencies_from_traceroute(target, traceroute, v4):
 		target[ip_addresses] = all_latencies
 
 
-def download_data_from_ripe_atlas (start_time, end_time, msm_id, return_content = 0):
-
-	"""
-	This function essentially downloads the data from RIPE Atlas website and saves the 
-	result in the data/intermediate directory
-	Inputs
-		start_time -> The start time to collect the data (should be in datetime format)
-		end_time -> The end time for the traceroutes to be collected (should be in datetime format)
-		return_content -> By default 0, if set to 1, we return the last processed traceroutes
-	"""
-
-	fixed_url = "atlas.ripe.net/api/v2/measurements/"
-
-	start_time_int = int(calendar.timegm(start_time.timetuple()))
-	end_time_int = int(calendar.timegm(end_time.timetuple()))
-
+def download_data_from_ripe_atlas(start_time, end_time, msm_id, return_content=0, use_env_proxy=False):
+	"""Download and cache the raw results used by the geolocation validation path."""
 	save_directory = output_path('ripe_data')
-
-	if not os.path.exists(save_directory):
-		os.makedirs(save_directory, exist_ok = True)
-
-	current_process_time = datetime.fromtimestamp(start_time_int, tz = timezone.utc).strftime("%m_%d_%Y_%H_%M")
-	current_process_end_time = datetime.fromtimestamp(end_time_int, tz = timezone.utc).strftime("%m_%d_%Y_%H_%M")
-
-	file_name = 'raw_output_' + msm_id + '_' + current_process_time + '_to_' + current_process_end_time
-
-	if Path(save_directory / file_name).exists():
-  
-		save_file = save_directory / file_name
-  
-		with open(save_file, 'rb') as fp:
-			print ('Directly loading contents from stored file')
-			response_list = pickle.load(fp)
- 
-	else:
-  
-		print (f"Currently processing traceroutes starting from {current_process_time}.")
-
-		url = "https://{0}{1}/results/".format(fixed_url, msm_id)
-		params = {
-		 'start': start_time_int,
-		 'stop': end_time_int,
-		 'format': 'txt',
-		}
-  
-		response = requests.get(url, params=params, stream=True, timeout=(15, 180))
-		response_list = _parse_ripe_atlas_response(response)
-
-		save_file = save_directory / file_name
-
-		with open(save_file, 'wb') as fp:
-			pickle.dump(response_list, fp, protocol=pickle.HIGHEST_PROTOCOL)
-
-		print ("Finished processing all the traceroutes in the given data range.")
-
+	save_file = _raw_output_file(save_directory, msm_id, start_time, end_time)
+	cached = save_file.exists()
+	response_list = list(_iter_ripe_traceroutes_for_window(
+	 start_time, end_time, msm_id, use_env_proxy=use_env_proxy,
+	))
+	if not cached:
+		_write_ripe_pickle(save_file, response_list)
 	if return_content:
-		return (response_list, save_file)
-
+		return response_list, save_file
 
 
 def process_transform_traceroute (traceroute_data, save_file, return_content = 0):
@@ -293,22 +274,24 @@ def process_transform_traceroute (traceroute_data, save_file, return_content = 0
 
 @lru_cache(maxsize=200000)
 def check_if_ip_is_private (ip, v4=True):
- 
 	"""
 	A simple check if a given IP is in the private IP range or not
-	Returns True if in private IP range, else returns False
+	Returns True if in private IP range (or invalid/empty IP), else returns False
 	"""
- 
+	if not ip:
+		return True
+	try:
+		parsed_ip = ip_address(ip)
+	except ValueError:
+		return True
 	if v4:
-		if ip_address(ip) in private_ranges[0] or ip_address(ip) in private_ranges[1] or ip_address(ip) in private_ranges[2]:
+		if parsed_ip.version != 4:
 			return True
-		else:
-			return False
+		return parsed_ip in private_ranges[0] or parsed_ip in private_ranges[1] or parsed_ip in private_ranges[2]
 	else:
-		if ip_address(ip) in private_ranges_v6[0] or ip_address(ip) in private_ranges_v6[1] or ip_address(ip) in private_ranges_v6[2]:
-			return True 
-		else:
-			return False
+		if parsed_ip.version != 6:
+			return True
+		return parsed_ip in private_ranges_v6[0] or parsed_ip in private_ranges_v6[1] or parsed_ip in private_ranges_v6[2]
 
 
 
@@ -443,7 +426,9 @@ def _normalize_completed_chunk_files(completed_chunks):
 	return chunk_files
 
 
-def _ripe_process_traceroutes_fast(start_time, end_time, msm_id, ip_version, chunk_hours=2, resume=True):
+def _ripe_process_traceroutes_fast(
+	start_time, end_time, msm_id, ip_version, chunk_hours=2, resume=True, use_env_proxy=False,
+):
 	save_directory = output_path('ripe_data')
 	save_directory.mkdir(parents=True, exist_ok=True)
 	state_file = _resume_state_file(save_directory, msm_id, ip_version, start_time, end_time)
@@ -496,22 +481,36 @@ def _ripe_process_traceroutes_fast(start_time, end_time, msm_id, ip_version, chu
 				chunk_links = pickle.load(fp)
 		else:
 			logger.info('Stage 1/2/3: streaming RIPE chunk %s to %s for measurement %s', time, time_end, msm_id)
-			chunk_links = {}
-			raw_count = 0
-			processed_count = 0
-			skipped_count = 0
-			for raw_traceroute in _iter_ripe_traceroutes_for_window(time, time_end, msm_id):
-				raw_count += 1
+			for attempt in range(1, MAX_CHUNK_RETRIES + 2):
+				chunk_links = {}
+				raw_count = processed_count = skipped_count = 0
 				try:
-					traceroute = _transform_single_traceroute(raw_traceroute)
-				except Exception:
-					skipped_count += 1
-					continue
-				_update_link_latencies_from_traceroute(chunk_links, traceroute, v4)
-				processed_count += 1
+					for raw_traceroute in _iter_ripe_traceroutes_for_window(
+					 time, time_end, msm_id, use_env_proxy=use_env_proxy,
+					):
+						raw_count += 1
+						try:
+							traceroute = _transform_single_traceroute(raw_traceroute)
+							_update_link_latencies_from_traceroute(chunk_links, traceroute, v4)
+						except Exception:
+							skipped_count += 1
+							continue
+						processed_count += 1
+				except CHUNK_NETWORK_ERRORS as error:
+					if attempt > MAX_CHUNK_RETRIES:
+						url, params = _ripe_atlas_url_and_params(time, time_end, msm_id)
+						request_url = requests.Request('GET', url, params=params).prepare().url
+						raise RuntimeError(f'RIPE download failed: {request_url} -> {chunk_file}: {error}') from error
+					wait_seconds = min(60, 5 * attempt)
+					logger.warning(
+					 'RIPE measurement %s chunk %s to %s failed after %d records: %s. Retry %d/%d in %d seconds.',
+					 msm_id, time, time_end, raw_count, error, attempt, MAX_CHUNK_RETRIES, wait_seconds,
+					)
+					sleep(wait_seconds)
+				else:
+					break
 
-			with open(chunk_file, 'wb') as fp:
-				pickle.dump(chunk_links, fp, protocol=pickle.HIGHEST_PROTOCOL)
+			_write_ripe_pickle(chunk_file, chunk_links)
 
 			logger.info(
 				'Finished RIPE chunk %s to %s: raw=%d processed=%d skipped=%d chunk_links=%d',
@@ -531,18 +530,17 @@ def _ripe_process_traceroutes_fast(start_time, end_time, msm_id, ip_version, chu
 		count += 1
 		logger.info('Current count is %d and dictionary length is %d', count, len(d))
 
-		with open(state_file, 'wb') as fp:
-			pickle.dump({
-			 'completed': False,
-			 'count': count,
-			 'next_time': time,
-			 'checkpoint_file': chunk_file_str,
-			 'checkpoint_mode': 'chunk_delta',
-			 'completed_chunks': completed_chunks,
-			 'measurement': msm_id,
-			 'ip_version': ip_version,
-			 'chunk_hours': chunk_hours,
-			}, fp, protocol=pickle.HIGHEST_PROTOCOL)
+		_write_ripe_pickle(state_file, {
+		 'completed': False,
+		 'count': count,
+		 'next_time': time,
+		 'checkpoint_file': chunk_file_str,
+		 'checkpoint_mode': 'chunk_delta',
+		 'completed_chunks': completed_chunks,
+		 'measurement': msm_id,
+		 'ip_version': ip_version,
+		 'chunk_hours': chunk_hours,
+		})
 
 	end_time_int = int(calendar.timegm(end_time.timetuple()))
 	end_process_time = datetime.fromtimestamp(end_time_int, tz=timezone.utc).strftime("%m_%d_%Y_%H_%M")
@@ -550,27 +548,28 @@ def _ripe_process_traceroutes_fast(start_time, end_time, msm_id, ip_version, chu
 	logger.info('Finishing RIPE processing, doing the final save')
 	file_name = f'uniq_ip_dict_{msm_id}_all_links_v{ip_version}_min_all_latencies_only_{end_process_time}_count_' + str(count // 6)
 	save_file = save_directory / file_name
-	with open(save_file, 'wb') as fp:
-		pickle.dump(d, fp, protocol=pickle.HIGHEST_PROTOCOL)
+	_write_ripe_pickle(save_file, d)
 
-	with open(state_file, 'wb') as fp:
-		pickle.dump({
-		 'completed': True,
-		 'count': count,
-		 'next_time': end_time,
-		 'checkpoint_file': completed_chunks[-1] if completed_chunks else str(checkpoint_file),
-		 'checkpoint_mode': 'chunk_delta',
-		 'completed_chunks': completed_chunks,
-		 'final_file': str(save_file),
-		 'measurement': msm_id,
-		 'ip_version': ip_version,
-		 'chunk_hours': chunk_hours,
-		}, fp, protocol=pickle.HIGHEST_PROTOCOL)
+	_write_ripe_pickle(state_file, {
+	 'completed': True,
+	 'count': count,
+	 'next_time': end_time,
+	 'checkpoint_file': completed_chunks[-1] if completed_chunks else str(checkpoint_file),
+	 'checkpoint_mode': 'chunk_delta',
+	 'completed_chunks': completed_chunks,
+	 'final_file': str(save_file),
+	 'measurement': msm_id,
+	 'ip_version': ip_version,
+	 'chunk_hours': chunk_hours,
+	})
 
 	return d
 
 
-def ripe_process_traceroutes (start_time, end_time, msm_id, ip_version, geolocation_validation=False, chunk_hours=2, resume=True):
+def ripe_process_traceroutes(
+	start_time, end_time, msm_id, ip_version, geolocation_validation=False, chunk_hours=2, resume=True,
+	use_env_proxy=False,
+):
 
 	"""
 	This function puts it all together
@@ -589,7 +588,10 @@ def ripe_process_traceroutes (start_time, end_time, msm_id, ip_version, geolocat
 	checkpoint_file = _resume_checkpoint_file(save_directory, msm_id, ip_version, start_time, end_time)
 
 	if not geolocation_validation:
-		return _ripe_process_traceroutes_fast(start_time, end_time, msm_id, ip_version, chunk_hours=chunk_hours, resume=resume)
+		return _ripe_process_traceroutes_fast(
+		 start_time, end_time, msm_id, ip_version, chunk_hours=chunk_hours, resume=resume,
+		 use_env_proxy=use_env_proxy,
+		)
 
 	time = start_time
 	d = {}
@@ -634,7 +636,9 @@ def ripe_process_traceroutes (start_time, end_time, msm_id, ip_version, geolocat
 
 		print ('Stage 1 : Loading/Downloading the data from RIPE Atlas')
 		time_end = min(time + timedelta(hours=chunk_hours), end_time)
-		traceroute_output, save_file = download_data_from_ripe_atlas(time, time_end, msm_id, 1)
+		traceroute_output, save_file = download_data_from_ripe_atlas(
+		 time, time_end, msm_id, 1, use_env_proxy=use_env_proxy,
+		)
 		print (f'Length of raw traceroutes is {len(traceroute_output)}')
 
 		print ('Stage 2 : Processing the data from RIPE Atlas')

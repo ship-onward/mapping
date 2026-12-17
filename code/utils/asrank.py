@@ -40,101 +40,100 @@ __email__ = "<bradley@caida.org>"
 # CALIFORNIA HAS NO OBLIGATIONS TO PROVIDE MAINTENANCE, SUPPORT, UPDATES,
 # ENHANCEMENTS, OR MODIFICATIONS.
 #
-import re
 import argparse
-import sys
 import json
+import sys
 import time
-#from gql import gql, Client
-#from gql.transport.requests import RequestsHTTPTransport
-from graphqlclient import GraphQLClient
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import requests
+
 
 URL = "https://api.asrank.caida.org/v2/graphql"
-verbose = False
 PAGE_SIZE = 10000
-decoder = json.JSONDecoder()
-encoder = json.JSONEncoder()
 
-#method to print how to run script
-def print_help():
-    print (sys.argv[0],"-u as-rank.caida.org/api/v1")
-    
-######################################################################
-## Parameters
-######################################################################
-parser = argparse.ArgumentParser()
-parser.add_argument("-v", dest="verbose", help="prints out lots of messages", action="store_true")
-parser.add_argument("-a", dest="asns", help="download asns", type=str) 
-parser.add_argument("-o", dest="organizations", help="download organizations", type=str)
-parser.add_argument("-l", dest="asnLinks", help="download asn links", type=str)
-parser.add_argument("-q", dest="query", help="single query", type=str)
-parser.add_argument("-Q", dest="query", help="list query", type=str)
-parser.add_argument("-u", dest="url", help="API URL (https://api.asrank.caida.org/v2/graphiql)", type=str, default="https://api.asrank.caida.org/v2/graphql")
-parser.add_argument("-d", dest="debug_limit", help="sets the number to download", type=int)
-args = parser.parse_args()
 
-######################################################################
-## Main code
-######################################################################
-def main():
-    did_nothing = True
-    for fname,function in [
-            [args.asns, AsnsQuery], 
-            [args.organizations, OrganizationsQuery],
-            [args.asnLinks, AsnLinksQuery]
-            ]:
+def DownloadQuery(url, query, session=None):
+    client = session or requests
+    for attempt in range(3):
+        try:
+            with client.post(url, json={"query": query}, timeout=(10, 90)) as response:
+                response.raise_for_status()
+                result = response.json()
+        except (requests.RequestException, ValueError) as error:
+            status = error.response.status_code if isinstance(error, requests.HTTPError) else None
+            if attempt == 2 or (status is not None and status not in (408, 429) and status < 500):
+                raise RuntimeError(f"{url}: {error}") from error
+            time.sleep(2 ** attempt)
+            continue
+        if result.get("errors") or not result.get("data"):
+            raise RuntimeError(f"{url}: invalid GraphQL response: {result.get('errors', result)}")
+        return result
 
-        if fname:
-            DownloadList(args.url, fname, function, args.debug_limit)
-            did_nothing = False
-    if did_nothing:
-        parser.print_help()
-        sys.exit()
 
-######################################################################
-## Walks the list until it is empty
-######################################################################
-def DownloadList(url, fname, function, debug_limit):
-    hasNextPage = True
-    first = PAGE_SIZE
+def DownloadList(url, fname, function, debug_limit=None, verbose=False):
+    path = Path(fname).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
     offset = 0
+    try:
+        with (
+            requests.Session() as session,
+            NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as stream,
+        ):
+            temporary = Path(stream.name)
+            while debug_limit is None or offset < debug_limit:
+                first = PAGE_SIZE if debug_limit is None else min(PAGE_SIZE, debug_limit - offset)
+                collection, query = function(first, offset)
+                result = DownloadQuery(url, query, session=session)["data"][collection]
+                edges = result["edges"]
+                if debug_limit is not None:
+                    edges = edges[:debug_limit - offset]
+                for edge in edges:
+                    stream.write(json.dumps(edge["node"], ensure_ascii=False) + "\n")
+                offset += len(edges)
+                if verbose:
+                    print(f"{collection}: {offset}/{result['totalCount']}", flush=True)
+                if not result["pageInfo"]["hasNextPage"]:
+                    if debug_limit is None and offset != result["totalCount"]:
+                        raise ValueError(f"expected {result['totalCount']} {collection} rows, received {offset}")
+                    break
+                if not edges:
+                    raise ValueError(f"empty {collection} page at offset {offset}")
+            if not offset:
+                raise ValueError("ASRank returned no records")
+        temporary.replace(path)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+        raise RuntimeError(f"{url} -> {path}: {error}") from error
+    finally:
+        if "temporary" in locals():
+            temporary.unlink(missing_ok=True)
 
-    # Used by nested calls
 
-    start = time.time()
-    print ("writting",fname)
-    with open(fname,"w") as f:
-        while hasNextPage:
-            type,query = function(first, offset)
-            if offset == 0 and args.verbose:
-                print (query)
+def main():
+    parser = argparse.ArgumentParser(description="Download CAIDA ASRank v2 data.")
+    parser.add_argument("-v", dest="verbose", action="store_true", help="Show page counts")
+    parser.add_argument("-a", dest="asns", help="Download ASNs to this JSONL file")
+    parser.add_argument("-o", dest="organizations", help="Download organizations to this JSONL file")
+    parser.add_argument("-l", dest="asnLinks", help="Download ASN links to this JSONL file")
+    parser.add_argument("-q", "-Q", dest="query", help="Run one GraphQL query")
+    parser.add_argument("-u", dest="url", default=URL, help="ASRank v2 GraphQL URL")
+    parser.add_argument("-d", dest="debug_limit", type=int, help="Download at most this many rows per file")
+    args = parser.parse_args()
+    if args.debug_limit is not None and args.debug_limit < 1:
+        parser.error("-d must be positive")
 
-            data = DownloadQuery(url, query)
-            if not ("data" in data and type in data["data"]):
-                print ("Failed to parse:",data,file=sys.stderr)
-                sys.exit()
-            data = data["data"][type]
-            for node in data["edges"]:
-                print (encoder.encode(node["node"]), file=f)
+    downloads = [(args.asns, AsnsQuery), (args.organizations, OrganizationsQuery),
+                 (args.asnLinks, AsnLinksQuery)]
+    if args.query:
+        print(json.dumps(DownloadQuery(args.url, args.query), ensure_ascii=False))
+    elif not any(filename for filename, _ in downloads):
+        parser.error("provide a query or at least one output file")
+    for filename, query in downloads:
+        if filename:
+            DownloadList(args.url, filename, query, args.debug_limit, args.verbose)
+    return 0
 
-            hasNextPage = data["pageInfo"]["hasNextPage"]
-            offset += data["pageInfo"]["first"]
-
-            if args.verbose:
-                print ("    ",offset,"of",data["totalCount"], " ",time.time()-start,"(sec)",file=sys.stderr)
-                start = time.time()
-
-            if debug_limit and debug_limit < offset:
-                hasNextPage = False
-
-def DownloadQuery(url, query):
-    client = GraphQLClient(url)
-    return decoder.decode(client.execute(query))
-
-
-######################################################################
-## Queries
-######################################################################
 
 def AsnsQuery(first,offset):
     return [
@@ -255,5 +254,8 @@ def AsnLinksQuery(first, offset):
     }"""  % (first, offset)
     ]
 
-#run the main method
-main()
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except RuntimeError as error:
+        sys.exit(str(error))
